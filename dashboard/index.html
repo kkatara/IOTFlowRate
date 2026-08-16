@@ -1,0 +1,135 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>FlowRate Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdn.socket.io/4.7.1/socket.io.min.js"></script>
+  <link rel="stylesheet" href="styles.css">
+  <style>
+    :root { --color-up: #0b8457; --color-down: #1f6feb; --color-alert: #bb2b2b; --muted: #666; }
+    body { font-family: Arial, sans-serif; margin: 16px; }
+    .topbar { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px }
+    .cards { display:flex; gap:12px; margin-bottom:12px }
+    .card { padding:12px; border:1px solid #eee; border-radius:6px; min-width:120px }
+    .card .label { font-size:12px; color:var(--muted) }
+    .card .value { font-size:20px; margin-top:6px }
+    #charts { display:block; margin-bottom:12px }
+    canvas { width:100%; max-width:900px; height:300px; background:#fff; border:1px solid #ddd }
+    .controls { margin-bottom:12px }
+    #events { list-style:none; padding:0; max-height:200px; overflow:auto; border-top:1px dashed #eee }
+    .pulse { animation: pulse 1.2s ease; }
+    @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(187,43,43,0.6) } 70% { box-shadow: 0 0 0 12px rgba(187,43,43,0) } 100% { box-shadow:none } }
+  </style>
+</head>
+<body>
+  <h2>FlowRate Dashboard</h2>
+  <div class="topbar">
+    <div class="title">Flow2 Dashboard</div>
+    <div class="status">Connection: <span id="conn">disconnected</span></div>
+  </div>
+
+  <div class="cards">
+    <div class="card up">
+      <div class="label">Upstream</div>
+      <div class="value"><span id="up">-</span> <small style="font-size:12px;color:var(--muted)">L/min</small></div>
+    </div>
+    <div class="card down">
+      <div class="label">Downstream</div>
+      <div class="value"><span id="down">-</span> <small style="font-size:12px;color:var(--muted)">L/min</small></div>
+    </div>
+    <div class="card alert">
+      <div class="label">Alert</div>
+      <div class="value"><span id="alert">none</span></div>
+    </div>
+  </div>
+
+  <div id="charts">
+    <canvas id="chartUp"></canvas>
+  </div>
+
+  <div class="controls">
+    <button id="pause">Pause</button>
+    <button id="export">Export CSV</button>
+  </div>
+
+  <ul id="events"></ul>
+
+  <script>
+  (function(){
+    const socket = io();
+
+    const labels = [];
+    const upData = [];
+    const downData = [];
+    let paused = false;
+    const samples = [];
+
+    const ctx = document.getElementById('chartUp').getContext('2d');
+    const chart = new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: labels,
+        datasets: [
+          { label: 'Upstream (L/min)', data: upData, borderColor: getComputedStyle(document.documentElement).getPropertyValue('--color-up').trim() || '#0b8457', backgroundColor: 'rgba(11,132,87,0.08)', tension: 0.2, fill: true },
+          { label: 'Downstream (L/min)', data: downData, borderColor: getComputedStyle(document.documentElement).getPropertyValue('--color-down').trim() || '#1f6feb', backgroundColor: 'rgba(31,111,235,0.06)', tension: 0.2, fill: true }
+        ]
+      },
+      options: { animation:false, interaction: { mode: 'index', intersect: false }, plugins: { legend: {position:'top'} }, scales: { y: { beginAtZero: true } } }
+    });
+
+    function setConn(connected){
+      const el = document.getElementById('conn');
+      el.innerText = connected ? 'connected' : 'disconnected';
+      el.style.color = connected ? 'var(--color-up)' : 'var(--color-alert)';
+    }
+
+    document.getElementById('pause').addEventListener('click', () => {
+      paused = !paused;
+      document.getElementById('pause').innerText = paused ? 'Resume' : 'Pause';
+    });
+
+    document.getElementById('export').addEventListener('click', () => {
+      if (!samples.length) return alert('No samples to export');
+      const rows = ['ts,up,down,alert'];
+      for (const s of samples) rows.push(`${s.ts},${s.up},${s.down},${s.alert}`);
+      const blob = new Blob([rows.join('\n')], {type:'text/csv'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = 'flow2_export.csv'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+    });
+
+    function pushSample(ts, up, down, alert){
+      samples.push({ts, up, down, alert});
+      if (samples.length > 1000) samples.shift();
+      if (paused) return;
+      const timeStr = new Date(ts).toLocaleTimeString();
+      labels.push(timeStr);
+      upData.push(up);
+      downData.push(down);
+      if (labels.length > 60) { labels.shift(); upData.shift(); downData.shift(); }
+      chart.update();
+      document.getElementById('up').innerText = up.toFixed(3);
+      document.getElementById('down').innerText = down.toFixed(3);
+      const alertEl = document.getElementById('alert');
+      alertEl.innerText = alert ? 'YES' : 'none';
+      alertEl.style.color = alert ? 'var(--color-alert)' : 'var(--color-up)';
+      const alertCard = document.querySelector('.card.alert');
+      if (alert) { alertCard.classList.add('pulse'); setTimeout(()=>alertCard.classList.remove('pulse'), 1200); }
+      const ev = document.createElement('li');
+      ev.innerText = `${timeStr} — up ${up.toFixed(3)} / down ${down.toFixed(3)} ${alert? '⚠️':''}`;
+      const events = document.getElementById('events'); events.insertBefore(ev, events.firstChild);
+    }
+
+    socket.on('telemetry', (msg) => {
+      const ts = msg.ts ? msg.ts : (msg.recv_ts ? msg.recv_ts : Date.now());
+      pushSample(ts, parseFloat(msg.flow_up), parseFloat(msg.flow_down), msg.alert === true || msg.alert === 'true');
+    });
+
+    socket.on('connect', () => setConn(true));
+    socket.on('disconnect', () => setConn(false));
+
+    setConn(false);
+  })();
+  </script>
+</body>
+</html>
